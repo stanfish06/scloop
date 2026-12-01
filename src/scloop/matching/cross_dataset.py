@@ -246,6 +246,7 @@ class CrossDatasetMatcher:
     homology_data_list: list[HomologyData] = Field(default_factory=list)
     mapping_model: MLPregressor | NeuralODEregressor | None = None
     loop_matching_result: CrossLoopMatchResult | None = None
+    topology_report: dict | None = None
 
     _nf_input_dim: int | None = None
     _nf_target_dim: int | None = None
@@ -315,6 +316,275 @@ class CrossDatasetMatcher:
         else:
             logger.success("Reference mapping trained")
 
+    def _pad_nf_input(self, x: np.ndarray) -> np.ndarray:
+        x = np.asarray(x, dtype=np.float32)
+        if self.meta.model_type == "nf":
+            assert self._nf_max_dim is not None
+            if x.shape[1] < self._nf_max_dim:
+                x = np.pad(x, ((0, 0), (0, self._nf_max_dim - x.shape[1])))
+        return x
+
+    def _map_to_reference(self, shared_emb: np.ndarray) -> np.ndarray:
+        assert self.mapping_model is not None
+        ref_emb = self.mapping_model.predict_new(self._pad_nf_input(shared_emb))
+        if self.meta.model_type == "nf":
+            assert self._nf_target_dim is not None
+            ref_emb = ref_emb[:, : self._nf_target_dim]
+        return ref_emb
+
+    def _topology_side(self, dataset_idx: Index_t) -> dict:
+        """PH vertex cloud and loop cycles of one dataset.
+
+        cloud: the reference's target embedding for the reference (where φ(query) lives),
+        the PH embedding for a query. Cycles are the first valid representative of each
+        selected loop class, as local edge arrays over the PH vertex set.
+        """
+        from .surrogate import cycle_to_edges
+
+        adata = self.adata_list[dataset_idx]
+        hd = self.homology_data_list[dataset_idx]
+        assert hd.meta.preprocess is not None
+        vertex_ids = list(hd._original_vertex_ids)
+        cloud_key = (
+            self.meta.reference_embedding_keys[dataset_idx]
+            if dataset_idx == self.meta.reference_idx
+            else f"X_{hd.meta.preprocess.embedding_method}"
+        )
+        cycles, class_position = [], {}
+        for class_idx, loop_class in enumerate(hd.selected_loop_classes):
+            if loop_class is None or not loop_class.representatives:
+                continue
+            reps = loop_class.filter_valid(loop_class.representatives)
+            if not reps:
+                continue
+            try:
+                edges = cycle_to_edges(reps[0], vertex_ids)
+            except ValueError as err:
+                logger.warning(
+                    f"dataset {dataset_idx} loop {class_idx} skipped for topology: {err}"
+                )
+                continue
+            if len(edges) < 3:
+                continue
+            class_position[class_idx] = len(cycles)
+            cycles.append(edges)
+        return {
+            "cloud": np.asarray(adata.obsm[cloud_key], dtype=np.float32)[vertex_ids],
+            "shared": np.asarray(
+                adata.obsm[self.meta.shared_embedding_key], dtype=np.float32
+            )[vertex_ids],
+            "cycles": cycles,
+            "class_position": class_position,
+        }
+
+    def _topology_align_targets(
+        self, sides: dict, min_persistence: float, kwargs_match: dict
+    ) -> dict[int, dict[int, tuple[float, float]]]:
+        """Cross-match on the current map and give each matched query loop its reference
+        partner's exact (birth, death) in the reference target embedding."""
+        from .surrogate import loop_persistence
+
+        ref_idx = self.meta.reference_idx
+        ref = sides[ref_idx]
+        ref_labels = (
+            loop_persistence(ref["cloud"], ref["cycles"], min_persistence)
+            if ref["cycles"]
+            else np.zeros((0, 3))
+        )
+        self._transform_all_to_reference()
+        targets: dict[int, dict[int, tuple[float, float]]] = {}
+        for q in sides:
+            if q == ref_idx:
+                continue
+            source, target = min(q, ref_idx), max(q, ref_idx)
+            matches = self._loops_cross_match_image(
+                source_dataset_idx=source, target_dataset_idx=target, **kwargs_match
+            )
+            for source_class, target_class, _, _ in matches:
+                q_class, r_class = (
+                    (source_class, target_class)
+                    if source == q
+                    else (target_class, source_class)
+                )
+                q_pos = sides[q]["class_position"].get(q_class)
+                r_pos = ref["class_position"].get(r_class)
+                if q_pos is None or r_pos is None:
+                    continue
+                targets.setdefault(q, {})[q_pos] = (
+                    float(ref_labels[r_pos, 0]),
+                    float(ref_labels[r_pos, 1]),
+                )
+        # these matches only serve as alignment labels; the final matching reruns on the tuned map
+        self.loop_matching_result = None
+        return targets
+
+    def _finetune_topology(
+        self,
+        n_epochs: int = 200,
+        weight_presence: float = 1.0,
+        weight_rank: float = 1.0,
+        weight_align: float = 0.0,
+        weight_floor: float = 0.0,
+        presence_normalization: Literal["none", "initial"] = "none",
+        floor_units: Literal["scale", "raw"] = "scale",
+        rank_temperature: float = 0.1,
+        n_surrogate_models: int = 3,
+        n_surrogate_epochs: int = 60,
+        kwargs_surrogate_model: dict | None = None,
+        kwargs_augment: dict | None = None,
+        kwargs_align_match: dict | None = None,
+        n_workers: int = DEFAULT_N_MAX_WORKERS,
+        seed: int = 0,
+    ) -> dict:
+        """Second training stage of the nf map: MSE plus surrogate topology terms on each query."""
+        import torch
+        import torch.nn.functional as F
+
+        from .surrogate import (
+            AugmentConfig,
+            TopologyTerm,
+            build_training_set,
+            cloud_scale,
+            loop_persistence,
+            train_surrogate,
+        )
+
+        if not isinstance(self.mapping_model, NeuralODEregressor):
+            raise TypeError("topology fine-tuning needs model_type='nf'")
+        report: dict = {"queries": {}}
+        if (
+            weight_presence == 0
+            and weight_rank == 0
+            and weight_align == 0
+            and weight_floor == 0
+        ):
+            self.mapping_model.fit(max_epochs=n_epochs)
+            self.topology_report = report
+            return report
+
+        ensure_logging()
+        cfg = AugmentConfig(**(kwargs_augment or {}))
+        ref_idx = self.meta.reference_idx
+        sides = {i: self._topology_side(i) for i in range(len(self.adata_list))}
+        ref = sides[ref_idx]
+        align_targets = (
+            self._topology_align_targets(
+                sides, cfg.min_persistence, kwargs_align_match or {"verbose": False}
+            )
+            if weight_align > 0
+            else {}
+        )
+
+        terms = []
+        for q, side in sides.items():
+            if q == ref_idx or not side["cycles"]:
+                continue
+            cycles = side["cycles"]
+            mapped = self._map_to_reference(side["shared"])
+            sources = [
+                (side["cloud"], cycles),
+                (side["shared"], cycles),
+                (mapped, cycles),
+            ]
+            if ref["cycles"]:
+                sources.append((ref["cloud"], ref["cycles"]))
+            samples = build_training_set(
+                sources, cfg, seed=seed + q, n_workers=n_workers
+            )
+            surrogate, metrics = train_surrogate(
+                samples,
+                n_models=n_surrogate_models,
+                n_epochs=n_surrogate_epochs,
+                seed=seed + q,
+                model_kwargs=kwargs_surrogate_model,
+            )
+            logger.info(f"Surrogate for dataset {q}: {metrics['validation']}")
+            own = loop_persistence(side["cloud"], cycles, cfg.min_persistence)
+            align = np.full((len(cycles), 2), np.nan, dtype=np.float32)
+            for pos, partner in align_targets.get(q, {}).items():
+                align[pos] = partner
+            assert self._nf_target_dim is not None
+            # surrogate on the stage-1 map: presence weights and persistence floors
+            device = next(surrogate.parameters()).device
+            with torch.no_grad():
+                start = surrogate(
+                    torch.from_numpy(mapped).to(device),
+                    [torch.from_numpy(c).to(device) for c in cycles],
+                )
+            start_bce = F.binary_cross_entropy_with_logits(
+                start["logit"], torch.ones_like(start["logit"]), reduction="none"
+            ).cpu()
+            start_persistence = start["death"] - start["birth"]
+            if floor_units == "scale":
+                start_persistence = start_persistence / start["scale"]
+            start_persistence = start_persistence.cpu().clamp_min(1e-3)
+            terms.append(
+                TopologyTerm(
+                    surrogate=surrogate,
+                    query_x=torch.from_numpy(self._pad_nf_input(side["shared"])),
+                    cycles=[torch.from_numpy(c) for c in cycles],
+                    target_dim=self._nf_target_dim,
+                    own_persistence=torch.tensor(
+                        (own[:, 1] - own[:, 0]) / cloud_scale(side["cloud"]),
+                        dtype=torch.float32,
+                    ),
+                    align_targets=torch.from_numpy(align),
+                    align_scale=cloud_scale(ref["cloud"]),
+                    weight_presence=weight_presence,
+                    weight_rank=weight_rank,
+                    weight_align=weight_align,
+                    weight_floor=weight_floor,
+                    rank_temperature=rank_temperature,
+                    presence_weights=1 / start_bce.clamp_min(1e-3)
+                    if presence_normalization == "initial"
+                    else None,
+                    persistence_floor=start_persistence,
+                    floor_units=floor_units,
+                )
+            )
+            report["queries"][q] = {
+                "surrogate": metrics,
+                "n_samples": len(samples),
+                "n_aligned": int((~np.isnan(align[:, 0])).sum()),
+                "stage1_surrogate_bce": start_bce.tolist(),
+                "stage1_surrogate_persistence": start_persistence.tolist(),
+                "own_labels": own.tolist(),
+                "stage1_mapped_labels": loop_persistence(
+                    mapped, cycles, cfg.min_persistence
+                ).tolist(),
+            }
+
+        self.mapping_model.topology_terms = terms
+        logger.info(
+            f"Topology fine-tuning: {n_epochs} epochs, {len(terms)} query term(s)"
+        )
+        self.mapping_model.fit(max_epochs=n_epochs)
+        self.mapping_model.topology_terms = []
+
+        # exact PH next to the surrogate on the final map: a gap means φ exploited the surrogate
+        for term, (q, record) in zip(terms, report["queries"].items(), strict=True):
+            mapped = self._map_to_reference(sides[q]["shared"])
+            record["final_mapped_labels"] = loop_persistence(
+                mapped, sides[q]["cycles"], cfg.min_persistence
+            ).tolist()
+            with torch.no_grad():
+                out = term.surrogate(
+                    torch.from_numpy(mapped).to(
+                        next(term.surrogate.parameters()).device
+                    ),
+                    [
+                        c.to(next(term.surrogate.parameters()).device)
+                        for c in term.cycles
+                    ],
+                )
+            record["final_surrogate"] = {
+                "birth": out["birth"].cpu().tolist(),
+                "death": out["death"].cpu().tolist(),
+                "presence_probability": torch.sigmoid(out["logit"]).cpu().tolist(),
+            }
+        self.topology_report = report
+        return report
+
     def _compute_joint_reembedding(
         self,
         n_neighbors: int = 15,
@@ -371,25 +641,9 @@ class CrossDatasetMatcher:
             if dataset_idx == ref_idx:
                 ref_emb = adata.obsm[ref_key]
             else:
-                shared_emb = np.array(
-                    adata.obsm[self.meta.shared_embedding_key], dtype=np.float32
+                ref_emb = self._map_to_reference(
+                    np.asarray(adata.obsm[self.meta.shared_embedding_key])
                 )
-                assert self.mapping_model is not None
-
-                if self.meta.model_type == "nf":
-                    assert self._nf_max_dim is not None
-                    if shared_emb.shape[1] < self._nf_max_dim:
-                        pad_width = (
-                            (0, 0),
-                            (0, self._nf_max_dim - shared_emb.shape[1]),
-                        )
-                        shared_emb = np.pad(shared_emb, pad_width, mode="constant")
-
-                ref_emb = self.mapping_model.predict_new(shared_emb)
-
-                if self.meta.model_type == "nf":
-                    assert self._nf_target_dim is not None
-                    ref_emb = ref_emb[:, : self._nf_target_dim]
 
             adata.obsm[CROSS_MATCH_KEY] = ref_emb
 
@@ -638,7 +892,7 @@ class CrossDatasetMatcher:
         kwargs_equivalence: dict | None = None,
         verbose: bool = True,
         **nei_kwargs,
-    ) -> list[tuple[int, int]]:
+    ) -> list[tuple[int, int, LoopClassEquivalence | None, LoopClass | None]]:
         ref_idx = self.meta.reference_idx
         sides: list[CrossMatchSide] = []
         for dataset_idx in (source_dataset_idx, target_dataset_idx):

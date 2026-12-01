@@ -40,6 +40,7 @@ def match_loops(
     n_neighbors_reembed: int = 15,
     kwargs_model: dict | None = None,
     kwargs_match: dict | None = None,
+    kwargs_topology: dict | None = None,
 ) -> tuple[AnnData, pd.DataFrame, pd.DataFrame]:
     if kwargs_model is None:
         kwargs_model = {}
@@ -58,6 +59,10 @@ def match_loops(
     matcher = CrossDatasetMatcher(adata_list=adata_list, meta=meta)
 
     matcher._train_reference_mapping(**kwargs_model)
+
+    # optional second stage (nf only): MSE + surrogate topology terms
+    if kwargs_topology is not None:
+        matcher._finetune_topology(**kwargs_topology)
 
     matcher._transform_all_to_reference()
 

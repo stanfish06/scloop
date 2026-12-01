@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torchdyn.core import NeuralODE
 
 from .data_modules import nnRegressorDataModule
+from .surrogate import TopologyTerm
 
 
 class NeuralODEregressor(pl.LightningModule):
@@ -28,6 +29,7 @@ class NeuralODEregressor(pl.LightningModule):
     weight_decay: float
     trainer: pl.Trainer | None
     check_val_every_n_epoch: int
+    topology_terms: list[TopologyTerm]
     x_mean: torch.Tensor
     x_scale: torch.Tensor
     y_mean: torch.Tensor
@@ -68,6 +70,7 @@ class NeuralODEregressor(pl.LightningModule):
         self.weight_decay = weight_decay
         self.trainer = None
         self.check_val_every_n_epoch = check_val_every_n_epoch
+        self.topology_terms = []
         # the flow runs on centred, isotropically scaled coordinates so training does not
         # depend on embedding scale; a similarity transform keeps the map's topology
         for name, values in (("x", data.x), ("y", data.y)):
@@ -114,10 +117,27 @@ class NeuralODEregressor(pl.LightningModule):
     def compute_loss(self, y_hat, y):
         return F.mse_loss(y_hat, (y - self.y_mean) / self.y_scale)
 
+    def _topology_loss(self) -> torch.Tensor:
+        total = self.y_scale.new_zeros(())
+        for i, term in enumerate(self.topology_terms):
+            x = term.query_x.to(self.y_scale.device)
+            z = (self._standardized(x) * self.y_scale + self.y_mean)[
+                :, : term.target_dim
+            ]
+            loss, parts = term.loss(z)
+            total = total + loss
+            for name, value in parts.items():
+                self.log(f"topo_{i}_{name}", value, on_step=False, on_epoch=True)
+        return total
+
     def training_step(self, batch, batch_idx):
         x, y = batch
         loss = self.compute_loss(self._standardized(x), y)
         self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
+        if self.topology_terms:
+            topo = self._topology_loss()
+            self.log("train_topo_loss", topo, on_step=False, on_epoch=True)
+            loss = loss + topo
         return {"loss": loss}
 
     def validation_step(self, batch, batch_idx):
@@ -161,6 +181,8 @@ class NeuralODEregressor(pl.LightningModule):
         return t_eval, trajectory * self.y_scale + self.y_mean
 
     def fit(self, max_epochs: int = 100):
+        # predict_new leaves the module in eval mode; a second fit stage starts from there
+        self.train()
         self.trainer = pl.Trainer(
             max_epochs=max_epochs,
             accelerator="auto",
