@@ -206,3 +206,15 @@ src/scloop/
     ├── logging.py
     └── pvalues.py
 ```
+
+## Citation
+Manuscript in preparation. Until it is out, please cite the software:
+
+```bibtex
+@software{yu_scloop,
+  author = {Yu, Zhiyuan and Heemskerk, Idse},
+  title  = {scLoop: single-cell loop analysis},
+  year   = {2026},
+  url    = {https://github.com/stanfish06/scloop}
+}
+```
