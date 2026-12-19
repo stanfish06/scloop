@@ -665,7 +665,7 @@ class BootstrapAnalysis:
         ref_coords = np.array(loop_class.coordinates_vertices_representatives[0])
         ref_area = signed_area_2d(ref_coords)
 
-        for boot_id, loop_id in self.loop_tracks[idx_track].track_ipairs:
+        for boot_id, loop_id in self.loop_tracks[idx_track].track_ipairs():
             if boot_id < len(self.selected_loop_classes) and loop_id < len(
                 self.selected_loop_classes[boot_id]
             ):
